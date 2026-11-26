@@ -137,6 +137,34 @@ def test_search_capped_at_20(notes):
     assert len(search_notes("match")) == 20
 
 
+def test_search_matches_words_not_just_the_exact_phrase(notes):
+    # No line contains "closure rebind", but both words appear in the notes.
+    hits = search_notes("closure rebind")
+    assert {h["line_number"] for h in hits if h["file"] == "closures.md"} >= {2, 3}
+
+
+def test_search_ranks_by_cosine_similarity(notes):
+    (notes / "ranking.md").write_text(
+        "late binding in loops\n"
+        "name binding happens at runtime when the interpreter executes each statement\n"
+        "late binding closures capture variables, not values\n"
+    )
+    hits = [h for h in search_notes("late binding closures") if h["file"] == "ranking.md"]
+    # Exact-phrase line first, then by similarity; line 2 shares one word among many.
+    assert [h["line_number"] for h in hits] == [3, 1, 2]
+
+
+def test_search_plural_matches_singular(notes):
+    assert any(h["file"] == "advanced/decorators.md" for h in search_notes("closures"))
+
+
+def test_cosine_similarity_basics():
+    assert fs.cosine_similarity({"a": 1.0}, {"a": 2.0}) == pytest.approx(1.0)
+    assert fs.cosine_similarity({"a": 1.0}, {"b": 1.0}) == 0.0
+    assert fs.cosine_similarity({}, {"a": 1.0}) == 0.0
+    assert fs.cosine_similarity({"a": 1.0, "b": 1.0}, {"a": 1.0}) == pytest.approx(2 ** -0.5)
+
+
 @pytest.mark.parametrize("query", ["generators", "", "   "])
 def test_search_no_matches(notes, query):
     assert search_notes(query) == []

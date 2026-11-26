@@ -14,7 +14,10 @@ Run standalone (stdio transport): python src/mcp_servers/filesystem_server.py
 
 from __future__ import annotations
 
+import math
 import os
+import re
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -106,29 +109,92 @@ def read_study_file(filename: str) -> str:
         return f"Error: could not read '{filename}': {exc}"
 
 
+_WORD = re.compile(r"[a-z0-9_]+")
+
+
+def _stem(word: str) -> str:
+    # Just enough to let "closures" match "closure"; not a real stemmer.
+    if len(word) > 4 and word.endswith("es") and word[-3] in "sxz":
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+# Words too common to say anything about a line's topic.
+_STOP_WORDS = frozenset(
+    "a an and are as at be but by can do does for from has have how i if in into is it "
+    "its not no of on or so such that the their then there these this to was what when "
+    "where which while who why will with you your".split()
+)
+
+
+def _tokens(text: str) -> list[str]:
+    return [_stem(w) for w in _WORD.findall(text.lower()) if w not in _STOP_WORDS]
+
+
+def cosine_similarity(a: dict[str, float], b: dict[str, float]) -> float:
+    """Cosine of the angle between two sparse vectors: 0.0 (unrelated) to 1.0."""
+    if len(a) > len(b):
+        a, b = b, a
+    dot = sum(weight * b.get(term, 0.0) for term, weight in a.items())
+    if not dot:
+        return 0.0
+    norm_a = math.sqrt(sum(w * w for w in a.values()))
+    norm_b = math.sqrt(sum(w * w for w in b.values()))
+    return dot / (norm_a * norm_b)
+
+
+def _tfidf(tokens: list[str], idf: dict[str, float]) -> dict[str, float]:
+    counts = Counter(t for t in tokens if t in idf)
+    return {term: count * idf[term] for term, count in counts.items()}
+
+
 @mcp.tool()
 def search_notes(query: str) -> list[dict]:
-    """Find lines in the notes that contain the query (case-insensitive).
+    """Find the lines in the notes most relevant to the query (case-insensitive).
 
     Use a short keyword or phrase such as "nonlocal" or "late binding".
-    Returns up to 20 matches as {file, line_number, line}; use the file
-    names with read_study_file to read the surrounding context.
+    Lines containing the exact phrase come first, then lines sharing its
+    words, each ranked by TF-IDF cosine similarity. Returns up to 20
+    matches as {file, line_number, line}; use the file names with
+    read_study_file to read the surrounding context.
     """
     needle = (query or "").strip().lower()
     if not needle:
         return []
-    results: list[dict] = []
+
+    # Every non-blank line is a "document" for TF-IDF.
+    lines: list[tuple[str, int, str, list[str]]] = []
     for path in _md_files():
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
-        for number, line in enumerate(lines, 1):
-            if needle in line.lower():
-                results.append({"file": _relative(path), "line_number": number, "line": line.strip()})
-                if len(results) >= MAX_SEARCH_RESULTS:
-                    return results
-    return results
+        for number, line in enumerate(text.splitlines(), 1):
+            if line.strip():
+                lines.append((_relative(path), number, line, _tokens(line)))
+    if not lines:
+        return []
+
+    doc_freq = Counter(term for *_, tokens in lines for term in set(tokens))
+    n = len(lines)
+    # Smoothed IDF: always positive, so a term in every line still counts.
+    idf = {term: math.log((1 + n) / (1 + df)) + 1 for term, df in doc_freq.items()}
+    query_vec = _tfidf(_tokens(needle), idf)
+
+    scored = []
+    for order, (file, number, line, tokens) in enumerate(lines):
+        phrase = needle in line.lower()
+        score = cosine_similarity(query_vec, _tfidf(tokens, idf)) if query_vec else 0.0
+        if phrase or score > 0:
+            # Sort key: exact phrase first, then similarity, then note order.
+            scored.append(((not phrase, -score, order), file, number, line))
+    scored.sort(key=lambda item: item[0])
+    return [
+        {"file": file, "line_number": number, "line": line.strip()}
+        for _, file, number, line in scored[:MAX_SEARCH_RESULTS]
+    ]
 
 
 @mcp.resource("notes://index")

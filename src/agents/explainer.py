@@ -50,7 +50,7 @@ def tool_read_file(filename: str) -> str:
 def tool_search_notes(query: str) -> str:
     """Search all notes for a keyword or short phrase (case-insensitive).
 
-    Returns matching lines with their file and line number.
+    Returns matching lines with their file and line number, most relevant first.
     """
     hits = search_notes(query)
     return json.dumps(hits) if hits else "No matches found."
